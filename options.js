@@ -7,7 +7,7 @@
     // この拡張機能ごとの違い
     const CONFIG = {
         appId: 'x_post_copy_save',
-        name: 'X Post Copy Button',
+        name: 'ツイッターツイート保存',
         multiFile: false,      // 1回の操作で複数ファイルを保存し得るか(連番の警告に使う)
         sampleExt: 'txt',   // プレビューに付ける拡張子
         hasQuoted: false,      // 「引用ツイート画像も含む」の設定を持つか(x_img_dl だけ)

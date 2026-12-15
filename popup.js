@@ -1,7 +1,7 @@
 // ポップアップの表示内容。3つの拡張機能で同じ構造にしてある(違うのは表示名・説明文と、x_img_dl のチェックボックスだけ)。
 // バージョンは manifest.json から取得する(版を上げても、ここを書き換える必要がないようにするため)。
 // 表示言語は、オプションページで選んだ言語(既定は日本語)に従う。
-const DISPLAY_NAME = 'X Post Copy Button';
+const DISPLAY_NAME = 'ツイッターツイート保存';
 
 I18N.extend({
   ja: { 'ext.popupDesc': "X（旧Twitter）の投稿のテキストをコピー・保存するボタンを追加するChromeブラウザ拡張機能" },
