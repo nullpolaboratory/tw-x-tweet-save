@@ -1,0 +1,31 @@
+/* Injected Button Styles */
+.action-button-container {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.action-button-svg {
+  cursor: pointer;
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  border-radius: 50%;
+  transition: background-color 0.2s;
+  fill: rgb(113, 118, 123);
+}
+
+.action-button-svg:hover {
+  background-color: rgba(29, 155, 240, 0.1);
+  fill: rgb(29, 155, 240);
+}
+
+.status-message {
+  font-size: 14px;
+  white-space: nowrap;
+  color: #1DA1F2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+}

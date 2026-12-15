@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "X Post Copy Button",
+  "version": "1.0.0",
+  "description": "X（旧Twitter）の投稿のテキストをコピー・保存するボタンを追加するChromeブラウザ拡張機能",
+  "minimum_chrome_version": "111",
+  "permissions": [
+    "clipboardWrite",
+    "downloads",
+    "offscreen",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://pbs.twimg.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://x.com/*", "https://twitter.com/*"],
+      "js": ["inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://x.com/*", "https://twitter.com/*"],
+      "js": ["filename.js", "history.js", "i18n.js", "markdown.js", "content.js"],
+      "css": ["styles.css"]
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": "icons/icon032.png"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/icon016.png",
+    "32": "icons/icon032.png",
+    "48": "icons/icon048.png",
+    "128": "icons/icon128.png"
+  }
+}
