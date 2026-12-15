@@ -1,4 +1,4 @@
-# X Post Copy Button
+# Twitter Tweet Save
 
 [日本語](README.md) | English
 
@@ -92,7 +92,7 @@ file-name/
 
 - The ZIP file name follows the same file name pattern as text saving (only the extension is `.zip`). The contents are placed in a folder with the same name, so that several ZIP files do not mix when extracted.
 - Images are linked from the Markdown with relative paths such as `![Image 1](media/img-01.jpg)`, so the extracted folder can be opened as it is in a Markdown viewer (Typora, Obsidian, VS Code, etc.).
-- Images are saved in their **original resolution** (the same setting as X Image Downloader).
+- Images are saved in their **original resolution** (the same setting as [Twitter Image Downloader](https://github.com/nullpolaboratory/tw-x-image-downloader)).
 - The ZIP contains the title, post URL, author, date and time, cover image and body. Headings, bold text, links, numbered lists, code blocks, tables and quoted posts embedded in the article are written in Markdown. A quoted post is written as a block quote (`>`) from "--- 引用元ポスト ---" to "--- 引用元ポスト ここまで ---".
 - When "Add the save time" is on, a `Saved:` line is added at the end of the Markdown.
 
@@ -104,7 +104,7 @@ Videos are large and would make the browser heavy, so they are not saved. Where 
 > 🎬 **Video #1**(0:10): A video is embedded at this position
 ```
 
-Save the videos with the sister extension "X Video Downloader", which numbers the files. `#1`, `#2`… in the Markdown match the serial numbers (`?serialnum?`) of the saved video files, in the same order. Videos inside a quoted post embedded in the article are not counted.
+Save the videos with the sister extension "[Twitter Video Downloader](https://github.com/nullpolaboratory/tw-x-video-downloader)", which numbers the files. `#1`, `#2`… in the Markdown match the serial numbers (`?serialnum?`) of the saved video files, in the same order. Videos inside a quoted post embedded in the article are not counted.
 
 **How the body is built**
 
@@ -122,7 +122,7 @@ Save the videos with the sister extension "X Video Downloader", which numbers th
 
 ### Order of buttons with the other extensions
 
-This extension can be used together with its sister extensions, X Image Downloader and X Video Downloader. When they are used together, the buttons are lined up in the order "download images → download video → copy → save → copy link", no matter which extension loads first.
+This extension can be used together with its sister extensions, [Twitter Image Downloader](https://github.com/nullpolaboratory/tw-x-image-downloader) and [Twitter Video Downloader](https://github.com/nullpolaboratory/tw-x-video-downloader). When they are used together, the buttons are lined up in the order "download images → download video → copy → save → copy link", no matter which extension loads first.
 
 ## Settings
 
@@ -234,7 +234,7 @@ You can choose "日本語" (default) or "English" with the language selector on 
 - The history limit, the Shift+click setting and the history itself (a list of post IDs) are exported too. **The more entries the history has, the larger the exported JSON file gets** (about 220 KB for 10,000 entries, 2.2 MB for 100,000). When imported, the history is added to your current history (duplicates are skipped) and applied immediately. Only the history from this extension's own JSON is imported.
 - The file name is `x_post_copy_save_settings_YYYYMMDDHHMMSS.json`, with the export time (following the time zone setting).
 - Importing fills in the form. Nothing is applied until you press "Save settings" (only the language switches and is saved immediately).
-- You can also import the JSON of the other extensions (X Image Downloader, X Video Downloader, X Post Copy Button); only the shared items (template, save dialog, time zone, language) are read.
+- You can also import the JSON of the other extensions (Twitter Image Downloader, Twitter Video Downloader, Twitter Tweet Save); only the shared items (template, save dialog, time zone, language) are read.
 - If the template has errors, or an item has the wrong format, that item is ignored.
 - Example:
 
