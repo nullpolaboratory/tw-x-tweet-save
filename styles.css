@@ -20,6 +20,12 @@
   fill: rgb(29, 155, 240);
 }
 
+/* 新UI用: 新UIは全要素が border-box なので、24px+余白4px のアイコンが16pxに縮む。
+   content-box に戻して、画像・動画のボタン(24pxのアイコン)と同じ大きさにそろえる */
+.action-button-container.xext-new-ui .action-button-svg {
+  box-sizing: content-box;
+}
+
 .status-message {
   font-size: 14px;
   white-space: nowrap;

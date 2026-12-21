@@ -82,6 +82,11 @@ const historyState = XHIST.createClientState(scheduleMarkRefresh);
 
 // 外側ポスト(引用ブロックを除く)のIDだけを軽く取り出す。extractTweetDetails と同じ判定で、保存時に履歴へ記録するIDと一致する。
 function getPostTweetId(post) {
+    // 新UI(data-testid が無い画面)は、xdom.js で取り出す
+    if (XDOM.isNewPost(post)) {
+        const info = XDOM.extractNewInfo(post);
+        return info ? info.tweetId : null;
+    }
     const userNames = post.querySelectorAll('[data-testid="User-Name"]');
     let quoteBlock = null;
     if (userNames.length >= 2) {
@@ -167,6 +172,7 @@ function sortXExtButtons(actionsBar) {
 }
 
 function injectButtons(post) {
+    if (XDOM.isNewPost(post) && XDOM.isNestedPost(post)) return; // 新UI: 他の投稿や引用・埋め込みの枠の中の投稿には付けない(旧UIは従来どおり)
     // すでにボタンが付いていれば何もしない。Xの再描画でボタンが消えていれば、付け直す
     if (post.querySelector('.action-button-container')) {
         // ボタンがあっても、Xが要素を使い回して中身が別の投稿に変わっていることがあるので、「済み」の表示は確かめ直す
@@ -174,7 +180,7 @@ function injectButtons(post) {
         return;
     }
 
-    const actionsBar = post.querySelector('div[role="group"]');
+    const actionsBar = XDOM.findActionBar(post);
     if (!actionsBar) return;
 
     let copyButton, saveButton, linkButton;
@@ -266,6 +272,15 @@ function injectButtons(post) {
     saveButton = createIconButton(ICONS.SAVE, 'ext.tip.save', saveHandler, 31);
     saveButton.dataset.xextDone = '0';
     linkButton = createIconButton(ICONS.LINK, 'ext.tip.link', linkHandler, 32);
+    if (XDOM.isNewPost(post)) {
+        // 新UIのバーは幅が詰まると縮むので、ボタンは縮めない。
+        // また、新UIは全要素を box-sizing: border-box にしているため、アイコン(24px+余白4px)が16pxに縮んで見える。
+        // 新UIのボタンにだけ目印のクラスを付け、styles.css で content-box に戻す(旧UIの見た目は変えない)
+        [copyButton, saveButton, linkButton].forEach((button) => {
+            button.style.flexShrink = '0';
+            button.classList.add('xext-new-ui');
+        });
+    }
 
     // Insert before the last icon (share button)
     const lastIcon = actionsBar.lastElementChild;
@@ -289,7 +304,8 @@ function injectButtons(post) {
 // 同じフレームに集中した変更は Set でまとめ、次の描画の直前に1回だけ処理する。
 // 監視対象は document.body 全体。primaryColumn は画面遷移で作り直されることがあり、
 // 古い要素を監視し続けるとボタンが付かなくなるため。
-const TWEET_SELECTOR = 'article[data-testid="tweet"]';
+// 投稿の目印は、旧UIと新UIの両方(xdom.js)
+const TWEET_SELECTOR = XDOM.POST_SELECTOR;
 const pendingTweets = new Set();
 let flushScheduled = false;
 
@@ -323,12 +339,23 @@ function queueTweetsIn(node) {
     node.querySelectorAll(TWEET_SELECTOR).forEach(queueTweet);
 }
 
+// 新UIは、読み込み中の枠(スケルトン)を先に出し、あとから投稿の中身に差し替える。
+// 枠の段階では data-href などが付いていないことがあるので、それらの属性が付いたとき・変わったときも対象にする。
 const tweetObserver = new MutationObserver(mutations => {
     for (const mutation of mutations) {
+        if (mutation.type === 'attributes') {
+            queueTweetsIn(mutation.target);
+            continue;
+        }
         mutation.addedNodes.forEach(queueTweetsIn);
     }
 });
-tweetObserver.observe(document.body, { childList: true, subtree: true });
+tweetObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: XDOM.OBSERVED_ATTRIBUTES
+});
 
 // すでに表示されているツイートには、すぐ注入する
 document.querySelectorAll(TWEET_SELECTOR).forEach(tweet => injectButtons(tweet));
@@ -513,6 +540,208 @@ function markdownLabels() {
     };
 }
 
+
+// ---------------------------------------------------------------------------
+// 新UIの記事
+//
+// 新UIの記事の画面(DOM)は、画面に見えている部分しか描画されない(離れた部分は消える)ので、
+// 画面から本文を読むと途中が抜ける。そのため、新UIでは記事のデータ(inject.js が通信から控えたもの)だけから作る。
+// データが取れなかったときは、記事としては扱わず、通常のポストとして保存する。
+// ---------------------------------------------------------------------------
+
+/** 新UI: 記事の本文(data-article-part="body")がある記事のページか。 */
+function isNewUiArticle(post) {
+    return Array.from(post.querySelectorAll('[data-article-part="body"]'))
+        .some((el) => !XDOM.isInsideEmbed(post, el));
+}
+
+/** inject.js から受け取った「ポスト自身の本文」と「埋め込みポストの情報」を、安全な形にする(違えば空にする)。 */
+function sanitizeArticleExtras(extras) {
+    const result = { postText: '', embedded: {} };
+    if (!extras || typeof extras !== 'object') return result;
+    if (typeof extras.postText === 'string') result.postText = extras.postText;
+    if (extras.embedded && typeof extras.embedded === 'object') {
+        for (const id of Object.keys(extras.embedded)) {
+            const e = extras.embedded[id];
+            if (/^\d+$/.test(id) && e && typeof e.url === 'string' && typeof e.displayName === 'string'
+                && typeof e.username === 'string' && typeof e.text === 'string') {
+                result.embedded[id] = { url: e.url, displayName: e.displayName, username: e.username, text: e.text };
+            }
+        }
+    }
+    return result;
+}
+
+/**
+ * 新UI: 記事に埋め込まれたポストを、投稿IDから引けるようにまとめる。
+ * 通信のデータ(記事全体の分)を優先し、無いものだけ画面に出ている枠から補う。
+ * 返す値は markdown.js の getEmbedded と同じ { url, displayName, username, timestampText, text }。
+ */
+function collectNewUiEmbeddedPosts(post, extras) {
+    const map = new Map();
+    const withTime = (tweetId, info) => {
+        const t = XFN.timestampFromTweetId(tweetId);
+        return {
+            url: info.url,
+            displayName: info.displayName,
+            username: info.username,
+            timestampText: t !== null ? XFN.formatDeviceAndUtc(t) : '',
+            text: info.text
+        };
+    };
+    for (const block of post.querySelectorAll(NEW_UI_QUOTE_SELECTOR)) {
+        const info = readNewUiEmbeddedFrame(block, null);
+        if (info && !map.has(info.url.split('/').pop())) {
+            map.set(info.url.split('/').pop(), withTime(info.url.split('/').pop(), info));
+        }
+    }
+    for (const id of Object.keys(extras.embedded)) {
+        map.set(id, withTime(id, extras.embedded[id]));
+    }
+    return map;
+}
+
+/** 新UI: 記事のデータを、テキスト保存用の文字列にする(旧UIの画面から作る文字列に合わせた形)。 */
+function articleToPlainText(article, embedded) {
+    const entities = new Map();
+    for (const e of (article.entityMap || [])) {
+        if (e) entities.set(String(e.key), e);
+    }
+
+    // リンクの文字の直後に [URL] を付ける(旧UIの出力と同じ)
+    const withLinks = (block) => {
+        const chars = Array.from(block.text || '');
+        const urlAfter = new Map(); // 文字の位置 -> その直後に入れるURL
+        for (const range of (block.entityRanges || [])) {
+            const entity = entities.get(String(range.key));
+            if (entity && entity.type === 'LINK' && entity.data && typeof entity.data.url === 'string') {
+                urlAfter.set(Math.min(chars.length, range.offset + range.length), entity.data.url);
+            }
+        }
+        let out = '';
+        for (let i = 0; i <= chars.length; i++) {
+            if (urlAfter.has(i)) out += `[${urlAfter.get(i)}]`;
+            if (i < chars.length) out += chars[i];
+        }
+        return out;
+    };
+
+    const pieces = []; // { text, list }  list: 同じ種類のリストが続くときは、空行を入れない
+    let orderedNo = 0;
+    let codeLines = null;
+    const flushCode = () => {
+        if (codeLines) {
+            pieces.push({ text: codeLines.join('\n') });
+            codeLines = null;
+        }
+    };
+
+    for (const block of (article.blocks || [])) {
+        const type = block.type || 'unstyled';
+        if (type !== 'code-block') flushCode();
+        if (type !== 'ordered-list-item') orderedNo = 0;
+
+        if (type === 'atomic') {
+            const range = (block.entityRanges || [])[0];
+            const entity = range ? entities.get(String(range.key)) : null;
+            const data = (entity && entity.data) || {};
+            if (!entity) continue;
+            if (entity.type === 'TWEET') {
+                const id = String(data.tweetId || '');
+                const info = embedded.get(id) || { url: `https://x.com/i/status/${id}`, displayName: '', username: '', timestampText: '', text: '' };
+                const lines = [QUOTE_HEADER, ''];
+                if (info.url) lines.push(info.url);
+                const nameLine = `${info.displayName} ${info.username}`.trim();
+                if (nameLine) lines.push(nameLine);
+                if (info.timestampText) lines.push(`Timestamp: ${info.timestampText}`);
+                if (info.text) lines.push('\n' + info.text);
+                lines.push('', QUOTE_FOOTER);
+                pieces.push({ text: lines.join('\n') });
+            } else if (entity.type === 'MARKDOWN' && typeof data.markdown === 'string' && data.markdown.trim() !== '') {
+                // コードブロックや表。コードの囲み(```)は外して、中身だけにする
+                pieces.push({ text: data.markdown.replace(/^```[^\n]*\n/, '').replace(/\n```\s*$/, '').replace(/\s+$/, '') });
+            } else if (entity.type === 'DIVIDER') {
+                pieces.push({ text: '---' });
+            }
+            continue; // 画像・動画(MEDIA)は文字にならない
+        }
+        if (type === 'code-block') {
+            if (!codeLines) codeLines = [];
+            codeLines.push(block.text || '');
+            continue;
+        }
+
+        const text = withLinks(block);
+        if (text.trim() === '') continue;
+        if (type === 'ordered-list-item') {
+            orderedNo++;
+            pieces.push({ text: `${orderedNo}. ${text}`, list: 'ol' });
+        } else if (type === 'unordered-list-item') {
+            pieces.push({ text: `- ${text}`, list: 'ul' });
+        } else if (type === 'blockquote') {
+            pieces.push({ text: text.split('\n').map((l) => '> ' + l).join('\n') });
+        } else {
+            pieces.push({ text: text });
+        }
+    }
+    flushCode();
+
+    let out = '';
+    pieces.forEach((p, i) => {
+        const prev = pieces[i - 1];
+        out += (i === 0 ? '' : (prev && p.list && prev.list === p.list ? '\n' : '\n\n')) + p.text;
+    });
+    return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * 新UI: 記事のポストの、テキスト保存・コピー用の情報を作る。
+ * 記事のデータが取れなかったときは null(呼び出し側は、通常のポストとして扱う)。
+ */
+async function getNewUiArticleDetails(post, details) {
+    const tweetInfo = Object.assign({}, details.tweetInfo);
+    const lookup = await requestLookup(tweetInfo.tweetId, { wantArticle: true });
+    if (!lookup.article) return null;
+    const extras = lookup.articleExtras;
+
+    const parts = [];
+    if (details.postUrl) parts.push(details.postUrl);
+    parts.push(`${tweetInfo.displayName} ${tweetInfo.username}`);
+    parts.push(`Timestamp: ${XFN.formatDeviceAndUtc(tweetInfo.timestamp)}`);
+    // 記事のポスト自身の本文(記事へのリンクは除いてある)。あれば、題名の前に入れる
+    if (extras.postText) parts.push('\n' + extras.postText);
+
+    tweetInfo.title = lookup.article.title || '';
+    if (tweetInfo.title) parts.push('\nTitle: ' + tweetInfo.title + '\n');
+    parts.push('\n' + articleToPlainText(lookup.article, collectNewUiEmbeddedPosts(post, extras)));
+
+    return Object.assign({}, details, { tweetInfo: tweetInfo, textContent: parts.join('\n') });
+}
+
+/** 新UI: 記事のマークダウンを作る。データが取れなければ、例外を投げる(呼び出し側がテキスト保存に切り替える)。 */
+async function buildNewUiArticleMarkdown(post, details) {
+    const tweetInfo = details.tweetInfo;
+    const lookup = await requestLookup(tweetInfo.tweetId, { wantArticle: true });
+    if (!lookup.article) throw new Error('The article data was not captured');
+    const article = lookup.article;
+    if (!article.title) article.title = tweetInfo.title || '';
+    const extras = lookup.articleExtras;
+    const embedded = collectNewUiEmbeddedPosts(post, extras);
+
+    const headerLines = [];
+    if (details.postUrl) headerLines.push(details.postUrl);
+    headerLines.push(`${tweetInfo.displayName} ${tweetInfo.username}`);
+    headerLines.push(`Timestamp: ${XFN.formatDeviceAndUtc(tweetInfo.timestamp)}`);
+
+    const result = XMD.renderArticle(article, {
+        labels: markdownLabels(),
+        headerLines: headerLines,
+        introText: extras.postText,
+        getEmbedded: (tweetId) => embedded.get(String(tweetId)) || null
+    });
+    return { markdown: result.markdown, images: result.images, source: 'api' };
+}
+
 /** 記事に埋め込まれた引用元ポストを、投稿IDから引けるようにまとめる(画面に出ているものだけ)。 */
 function collectEmbeddedPosts(post) {
     const map = new Map();
@@ -680,6 +909,7 @@ function articleFromDom(post, title) {
  * 返り値: { markdown, images: [{ url, path }], source: 'api' | 'dom' }
  */
 async function buildArticleMarkdown(post, details) {
+    if (XDOM.isNewPost(post)) return buildNewUiArticleMarkdown(post, details); // 新UIは、データだけから作る
     const tweetInfo = details.tweetInfo;
     const lookup = await requestLookup(tweetInfo.tweetId, { wantArticle: true });
 
@@ -707,7 +937,10 @@ async function buildArticleMarkdown(post, details) {
 
 /** マークダウン保存の対象か(設定がONで、記事のページ)。 */
 async function shouldSaveMarkdown(post) {
-    if (!post.querySelector('[data-testid="twitterArticleRichTextView"]')) return false;
+    const isArticlePage = XDOM.isNewPost(post)
+        ? isNewUiArticle(post)
+        : !!post.querySelector('[data-testid="twitterArticleRichTextView"]');
+    if (!isArticlePage) return false;
     try {
         const stored = await chrome.storage.local.get([XFN.STORAGE_KEYS.saveMarkdown]);
         return stored[XFN.STORAGE_KEYS.saveMarkdown] === true;
@@ -845,7 +1078,7 @@ function sanitizeExpanded(expanded, requestedTco) {
  */
 function requestLookup(tweetId, options) {
     return new Promise((resolve) => {
-        const empty = { quoteUrl: null, cardUrl: null, expanded: {}, article: null };
+        const empty = { quoteUrl: null, cardUrl: null, expanded: {}, article: null, articleExtras: sanitizeArticleExtras(null) };
         const hasId = !!tweetId && tweetId !== 'undefined';
         const askQuote = hasId && !!options.wantQuote;
         const askCard = hasId && !!options.wantCard;
@@ -876,7 +1109,8 @@ function requestLookup(tweetId, options) {
                     quoteUrl: askQuote ? sanitizeQuoteUrl(data.url) : null,
                     cardUrl: askCard ? sanitizeCardUrl(data.cardUrl) : null,
                     expanded: sanitizeExpanded(data.expanded, tcoList),
-                    article: askArticle ? sanitizeArticle(data.article) : null
+                    article: askArticle ? sanitizeArticle(data.article) : null,
+                    articleExtras: sanitizeArticleExtras(askArticle ? data.articleExtras : null)
                 });
             }
         };
@@ -935,6 +1169,12 @@ async function getTweetDetails(post) {
     const tweetId = details.tweetInfo.tweetId;
     const hasId = tweetId !== 'undefined';
 
+    // 新UIの記事のページは、記事のデータから作る(取れなければ、通常のポストとして続ける)
+    if (hasId && XDOM.isNewPost(post) && isNewUiArticle(post)) {
+        const articleDetails = await getNewUiArticleDetails(post, details);
+        if (articleDetails) return articleDetails;
+    }
+
     const needQuoteUrl = details.hasQuote && hasId;
     const needCardUrl = details.needsCardUrl && hasId;
     const tcoList = Array.from(new Set(
@@ -957,7 +1197,135 @@ async function getTweetDetails(post) {
 }
 
 
+// ---------------------------------------------------------------------------
+// 新UI(data-testid が無い画面)用の取り出し処理
+//
+// 旧UIの処理(extractTweetDetails 以下)は data-testid(User-Name・tweetText・card.wrapper など)に頼っているため、
+// 新UIの投稿は、ここで別に取り出す。出力の形(行の並び)は旧UIと同じにそろえてある。
+//   - 投稿のURL・ID・ユーザー名・表示名は xdom.js の XDOM.extractNewInfo で取る
+//   - 投稿時刻は <time> が無いので、投稿ID(Snowflake ID)から求める
+//   - 本文は div[dir="auto"][lang]
+//   - リンクカードは、本文の外にある t.co へのリンク(<a>)
+//   - 引用ポストは div[role="link"][tabindex="0"][data-href]。引用元のURLは data-href にあるので、通信への問い合わせは不要
+// ---------------------------------------------------------------------------
+
+// 投稿そのもののURLの形(/ユーザー名/status/ID)
+const NEW_UI_STATUS_PATH = /^\/([^/]+)\/status\/(\d+)\/?$/;
+// 引用ポスト(の枠)
+const NEW_UI_QUOTE_SELECTOR = `${XDOM.EMBED_SELECTOR}[data-href*="/status/"]`;
+
+/**
+ * 新UI: 投稿の本文の要素を返す(本文が無ければ null)。引用・埋め込みの枠の中のものは対象外。
+ * タイムラインでは、本文(span[id$="-text"])と同じ div の中に「さらに表示」のボタンがあるので、
+ * ボタンを含めないよう、span のほうを返す。
+ */
+function findNewUiPostText(post) {
+    for (const div of post.querySelectorAll('div[dir="auto"][lang]')) {
+        if (XDOM.isInsideEmbed(post, div)) continue;
+        if (div.closest('[data-article-part]')) continue; // 記事の見出し・本文の中は、ポスト自身の本文ではない
+        return div.querySelector(':scope > span[id$="-text"]') || div;
+    }
+    return null;
+}
+
+/**
+ * 新UI: 引用ポストの情報を取り出す。引用ポストが無ければ null。
+ * 戻り値は { url, displayName, username, timestamp, text, tcoLinks }。
+ */
+function extractNewUiQuote(post, linkMap) {
+    const block = post.querySelector(NEW_UI_QUOTE_SELECTOR);
+    return block ? readNewUiEmbeddedFrame(block, linkMap) : null;
+}
+
+/** 新UI: 引用ポスト(または記事に埋め込まれたポスト)の枠から、情報を取り出す。取れなければ null。 */
+function readNewUiEmbeddedFrame(block, linkMap) {
+    const match = NEW_UI_STATUS_PATH.exec(new URL(block.getAttribute('data-href'), location.origin).pathname);
+    if (!match) return null;
+
+    // 表示名は、本文(lang 属性あり)ではない最初の div[dir="auto"]
+    const nameElement = block.querySelector('div[dir="auto"]:not([lang])');
+    const displayName = nameElement ? (getCombinedTextWithEmojis(nameElement).trim() || 'Unknown') : 'Unknown';
+
+    // 引用元の本文だけ、リンクを完全なURLにする(旧UIの引用と同じ扱い)
+    const textElement = block.querySelector('div[dir="auto"][lang]');
+    const text = textElement ? getCombinedTextWithEmojis(textElement, linkMap, true).trim() : '';
+
+    return {
+        url: `https://x.com/${match[1]}/status/${match[2]}`,
+        displayName: displayName,
+        username: '@' + match[1],
+        timestamp: XFN.timestampFromTweetId(match[2]),
+        text: text,
+        tcoLinks: collectTcoLinks(textElement)
+    };
+}
+
+/**
+ * 新UI: extractTweetDetails と同じ形({ tweetInfo, textContent, hasQuote, needsCardUrl, quoteTcoLinks, postUrl })で返す。
+ * hasQuote は、引用元のURLを通信から取る必要があるかどうか。新UIでは画面から取れるので、常に false。
+ */
+function extractNewUiTweetDetails(post, lookup) {
+    const linkMap = lookup ? lookup.expanded : null;
+    const info = XDOM.extractNewInfo(post);
+
+    const tweetId = info ? info.tweetId : 'undefined';
+    const username = info ? '@' + info.username : '@unknown';
+    const displayName = info ? info.displayName : 'Unknown';
+    const postUrl = info ? `${location.origin}/${info.username}/status/${info.tweetId}` : '';
+
+    // 投稿時刻は画面に無いので、投稿IDから求める。それも無理なら現在時刻で代用する(旧UIと同じ)
+    const fromId = info ? XFN.timestampFromTweetId(tweetId) : null;
+    const tweetInfo = {
+        timestamp: fromId !== null ? fromId : Date.now(),
+        tweetId: tweetId,
+        username: username,
+        displayName: displayName,
+        title: '' // 記事のタイトル(記事は未対応。通常の投稿として扱う)
+    };
+
+    const textContentParts = [];
+    if (postUrl) textContentParts.push(postUrl);
+    textContentParts.push(`${displayName} ${username}`);
+    textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(tweetInfo.timestamp)}`);
+
+    const textElement = findNewUiPostText(post);
+    textContentParts.push('\n' + (textElement ? getCombinedTextWithEmojis(textElement).trim() : ''));
+
+    // リンクカード: 本文の外にある t.co へのリンク。href(t.co)をそのまま入れる。
+    // 元のURLへの置き換えは、旧UIと同じく「t.co だけの行」の処理(getTweetDetails)が行う。
+    const cardLink = Array.from(post.querySelectorAll('a[href^="https://t.co/"]'))
+        .find(a => !XDOM.isInsideEmbed(post, a) && !(textElement && textElement.contains(a)));
+    if (cardLink) {
+        textContentParts.push(new URL(cardLink.href, location.href).href);
+    }
+
+    // 引用ポスト
+    const quote = extractNewUiQuote(post, linkMap);
+    if (quote) {
+        textContentParts.push('\n' + QUOTE_HEADER + '\n'); // 前後に空行を1行ずつ
+        textContentParts.push(quote.url);
+        textContentParts.push(`${quote.displayName} ${quote.username}`);
+        if (quote.timestamp !== null) {
+            textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(quote.timestamp)}`);
+        }
+        textContentParts.push('\n' + quote.text);
+    }
+
+    return {
+        tweetInfo: tweetInfo,
+        textContent: textContentParts.join('\n'),
+        hasQuote: false,
+        needsCardUrl: false,
+        quoteTcoLinks: quote ? quote.tcoLinks : [],
+        postUrl: postUrl
+    };
+}
+
 function extractTweetDetails(post, lookup) {
+    // 新UI(data-testid が無い画面)は、専用の取り出し処理へ
+    if (XDOM.isNewPost(post)) {
+        return extractNewUiTweetDetails(post, lookup);
+    }
     const quoteUrl = lookup ? lookup.quoteUrl : null;
     const cardUrl = lookup ? lookup.cardUrl : null;
     const linkMap = lookup ? lookup.expanded : null;

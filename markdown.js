@@ -238,6 +238,7 @@
      * options:
      *   labels:   { image(n), video(n, duration), videoNote, unsupported(type), cover, saveNote? } 表示文言(言語に合わせて呼び出し側が用意する)
      *   headerLines: タイトルの下に入れる行(URL・投稿者・投稿日時)
+     *   introText: 記事のポスト自身の本文(あれば、ヘッダー行の次・カバー画像の前に、通常の段落として入れる)
      *   getEmbedded(tweetId): 記事に埋め込まれた引用ポストの内容 { url, displayName, username, timestampText, text } または null
      */
     function renderArticle(article, options) {
@@ -339,6 +340,9 @@
         if (article.title) head.push('# ' + escapeText(article.title).replace(/\s*\n\s*/g, ' '));
         if (options.headerLines && options.headerLines.length > 0) {
             head.push(options.headerLines.map((l, i, arr) => (i < arr.length - 1 ? l + '  ' : l)).join('\n'));
+        }
+        if (typeof options.introText === 'string' && options.introText.trim() !== '') {
+            head.push(hardBreaks(escapeLineStarts(escapeText(options.introText.trim()))));
         }
         if (article.cover && article.cover.url) {
             const path = imagePathFor(article.cover.url, 'cover', images, imageByUrl);
