@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ツイッターツイート保存",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "X（旧Twitter）の投稿のテキストをコピー・保存するボタンを追加するChromeブラウザ拡張機能",
   "minimum_chrome_version": "111",
   "permissions": [

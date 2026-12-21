@@ -10,6 +10,8 @@ const QUOTE_HEADER = '--- 引用元ポスト ---';
 // 引用元ポストの終わりを示す行(記事の本文の途中に埋め込まれた引用だけ。
 // 記事では引用のあとにも本文が続くため、終わりも示す)
 const QUOTE_FOOTER = '--- 引用元ポスト ここまで ---';
+// 自動翻訳が表示されているとき、翻訳文のあとに原文を入れるための見出し
+const ORIGINAL_HEADER = '--- 原文 ---';
 
 // inject.js への問い合わせのタイムアウト(ms)。inject.js が動いていない場合に備えた保険
 const LOOKUP_TIMEOUT_MS = 500;
@@ -586,17 +588,24 @@ function collectNewUiEmbeddedPosts(post, extras) {
             displayName: info.displayName,
             username: info.username,
             timestampText: t !== null ? XFN.formatDeviceAndUtc(t) : '',
-            text: info.text
+            text: info.text,
+            translated: !!info.translated
         };
     };
     for (const block of post.querySelectorAll(NEW_UI_QUOTE_SELECTOR)) {
         const info = readNewUiEmbeddedFrame(block, null);
-        if (info && !map.has(info.url.split('/').pop())) {
-            map.set(info.url.split('/').pop(), withTime(info.url.split('/').pop(), info));
+        if (info && !map.has(info.id)) {
+            map.set(info.id, withTime(info.id, info));
         }
     }
     for (const id of Object.keys(extras.embedded)) {
-        map.set(id, withTime(id, extras.embedded[id]));
+        const domInfo = map.get(id);
+        const info = Object.assign({}, extras.embedded[id]);
+        // 画面で自動翻訳が表示されている場合は、画面の翻訳文と通信データの原文を両方入れる
+        if (domInfo && domInfo.translated) {
+            info.text = formatTranslatedBody(domInfo.text, { translated: '', original: info.text });
+        }
+        map.set(id, withTime(id, info));
     }
     return map;
 }
@@ -968,6 +977,79 @@ function collectTcoLinks(element) {
 }
 
 /**
+ * 自動翻訳が表示されている本文を、翻訳文と原文の両方にする。
+ * 画面(DOM)の翻訳文は引用枠などで省略されていることがあるため、通信から取れた全文が長ければそちらを使う。
+ * 通信から原文が取れなかった場合は、画面の翻訳文だけを返す。
+ */
+function formatTranslatedBody(domText, info) {
+    const shown = (domText || '').trim();
+    if (!info) return shown;
+
+    const translated = (info.translated || '').trim();
+    const original = (info.original || '').trim();
+    const body = translated.length >= shown.length ? translated : shown;
+    const normalize = (text) => text.replace(/\s+/g, ' ').trim();
+    if (original && normalize(original) !== normalize(body)) {
+        return `${body}\n\n${ORIGINAL_HEADER}\n${original}`;
+    }
+    return body;
+}
+
+// 本文同士を比べるための正規化。URLの省略表示や空白・省略記号の違いを吸収する。
+function normalizeBodyForCompare(text) {
+    return (text || '')
+        .replace(/https?:\/\/\S+/g, '')
+        .replace(/(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?:\/\S*)?/g, '')
+        .replace(/[\s…]+/g, '')
+        .toLowerCase();
+}
+
+/**
+ * 通常表示の本文を決める。
+ * 基本は画面(DOM)の本文を使い、通信側の本文が十分に長く、画面の本文と冒頭・末尾が一致する場合だけ
+ * 通信側の全文を使う。これにより「さらに表示」や引用枠で省略された本文を補いつつ、
+ * 投稿IDの取り違え、編集前の古い本文、削除済み引用の本文を採用しにくくする。
+ */
+function formatBody(domText, info, translated) {
+    const shown = (domText || '').trim();
+    if (translated) return formatTranslatedBody(shown, info);
+
+    const full = info && typeof info.original === 'string' ? info.original.trim() : '';
+    if (!shown || !full) return shown;
+    if (full.length < shown.length + 20) return shown;
+
+    const shownNorm = normalizeBodyForCompare(shown);
+    const fullNorm = normalizeBodyForCompare(full);
+    if (shownNorm.length < 20 || fullNorm.length <= shownNorm.length) return shown;
+
+    const head = shownNorm.slice(0, 80);
+    const tail = shownNorm.slice(-40);
+    const headMatches = fullNorm.startsWith(head) || fullNorm.slice(0, 240).includes(head);
+    const tailMatches = fullNorm.includes(tail);
+    return headMatches && tailMatches ? full : shown;
+}
+
+/** 「英語からの翻訳」「原文を表示」など、翻訳文が表示されていることを示す表示か。 */
+function isTranslationLabelText(text) {
+    const normalized = (text || '').replace(/\s+/g, ' ').trim();
+    return normalized.length <= 80
+        && (/からの翻訳/.test(normalized)
+            || /原文を表示/.test(normalized)
+            || /^Translated from\b/i.test(normalized)
+            || /^Show original$/i.test(normalized));
+}
+
+/** 範囲の中に、翻訳文が表示されていることを示す表示があるか。excluded の中は見ない。 */
+function hasTranslationLabel(scope, excluded) {
+    if (!scope) return false;
+    for (const el of scope.querySelectorAll('button, div, span')) {
+        if (excluded && excluded.contains(el)) continue;
+        if (isTranslationLabelText(el.textContent)) return true;
+    }
+    return false;
+}
+
+/**
  * 引用ブロック(post 内に埋め込まれた引用元ポスト)の情報をDOMから取り出す。
  * 引用ブロックは <a> ではなく <div role="link" tabindex="0"> で、
  * その中に User-Name / tweetText が入っている。
@@ -1017,11 +1099,12 @@ function extractQuoteInfo(post, linkMap) {
     // 本文(引用元の本文だけ、リンクを完全なURLにする)
     const tweetTextView = block.querySelector('[data-testid="tweetText"]');
     const text = tweetTextView ? getCombinedTextWithEmojis(tweetTextView, linkMap, true).trim() : '';
+    const translated = hasTranslationLabel(block, null);
 
     // 本文中のt.coリンク(元のURLへの変換を問い合わせる対象)
     const tcoLinks = collectTcoLinks(tweetTextView);
 
-    return { block, displayName, username, timestamp, text, tcoLinks };
+    return { block, displayName, username, timestamp, text, translated, tcoLinks };
 }
 
 
@@ -1070,21 +1153,41 @@ function sanitizeExpanded(expanded, requestedTco) {
 }
 
 /**
- * inject.js に、次の3つを1回の問い合わせでまとめて尋ねる。
+ * inject.js から受け取った自動翻訳の翻訳文と原文が、文字列の組になっているか確かめる。
+ * 問い合わせたツイートIDに対する応答だけを採用する。
+ */
+function sanitizeTranslations(translations, requestedIds) {
+    const result = {};
+    if (!translations || typeof translations !== 'object') return result;
+    for (const id of requestedIds) {
+        const info = translations[String(id)];
+        if (info && typeof info.translated === 'string' && typeof info.original === 'string') {
+            result[String(id)] = { translated: info.translated, original: info.original };
+        }
+    }
+    return result;
+}
+
+/**
+ * inject.js に、次のものを1回の問い合わせでまとめて尋ねる。
  *   (1) 外側ツイートIDに対応する引用元URL        (wantQuote)
  *   (2) 外側ツイートIDに対応するカード(埋め込み)の元URL (wantCard)
  *   (3) t.co に対応する元URL                     (tcoList)
+ *   (4) 自動翻訳の翻訳文と原文                   (translationIds)
  * 見つからない・応答が無い場合は空の結果を返す(reject はしない)。
  */
 function requestLookup(tweetId, options) {
     return new Promise((resolve) => {
-        const empty = { quoteUrl: null, cardUrl: null, expanded: {}, article: null, articleExtras: sanitizeArticleExtras(null) };
+        const empty = { quoteUrl: null, cardUrl: null, expanded: {}, article: null, articleExtras: sanitizeArticleExtras(null), translations: {} };
         const hasId = !!tweetId && tweetId !== 'undefined';
         const askQuote = hasId && !!options.wantQuote;
         const askCard = hasId && !!options.wantCard;
         const askArticle = hasId && !!options.wantArticle;
         const tcoList = options.tcoList || [];
-        if (!askQuote && !askCard && !askArticle && tcoList.length === 0) {
+        const translationIds = Array.from(new Set((options.translationIds || [])
+            .map((id) => String(id))
+            .filter((id) => /^\d+$/.test(id))));
+        if (!askQuote && !askCard && !askArticle && tcoList.length === 0 && translationIds.length === 0) {
             resolve(empty);
             return;
         }
@@ -1110,7 +1213,8 @@ function requestLookup(tweetId, options) {
                     cardUrl: askCard ? sanitizeCardUrl(data.cardUrl) : null,
                     expanded: sanitizeExpanded(data.expanded, tcoList),
                     article: askArticle ? sanitizeArticle(data.article) : null,
-                    articleExtras: sanitizeArticleExtras(askArticle ? data.articleExtras : null)
+                    articleExtras: sanitizeArticleExtras(askArticle ? data.articleExtras : null),
+                    translations: sanitizeTranslations(data.translations, translationIds)
                 });
             }
         };
@@ -1123,6 +1227,7 @@ function requestLookup(tweetId, options) {
         if (askCard) request.card = true;
         if (askArticle) request.article = String(tweetId);
         if (tcoList.length > 0) request.tco = tcoList;
+        if (translationIds.length > 0) request.translations = translationIds;
         window.postMessage(request, location.origin);
     });
 }
@@ -1177,20 +1282,33 @@ async function getTweetDetails(post) {
 
     const needQuoteUrl = details.hasQuote && hasId;
     const needCardUrl = details.needsCardUrl && hasId;
+    const translationIds = details.translationIds || [];
     const tcoList = Array.from(new Set(
         findStandaloneTcoUrls(details.textContent).concat(details.quoteTcoLinks)
     ));
-    if (!needQuoteUrl && !needCardUrl && tcoList.length === 0) {
+    if (!needQuoteUrl && !needCardUrl && tcoList.length === 0 && translationIds.length === 0) {
         return details;
     }
 
     const lookup = await requestLookup(tweetId, {
         wantQuote: needQuoteUrl,
         wantCard: needCardUrl,
-        tcoList: tcoList
+        tcoList: tcoList,
+        translationIds: translationIds
     });
 
-    const hasAnything = lookup.quoteUrl || lookup.cardUrl || Object.keys(lookup.expanded).length > 0;
+    // 旧UIでは、引用元の投稿IDが引用元URLを取るまで分からない。
+    // 引用ポストがある場合は、そのIDで翻訳文と原文をもう一度尋ねる。
+    if (details.quoteBodyLookupNeeded && lookup.quoteUrl) {
+        const quoteIdMatch = /\/status\/(\d+)$/.exec(lookup.quoteUrl);
+        if (quoteIdMatch && !lookup.translations[quoteIdMatch[1]]) {
+            const quoteLookup = await requestLookup(tweetId, { translationIds: [quoteIdMatch[1]] });
+            Object.assign(lookup.translations, quoteLookup.translations);
+        }
+    }
+
+    const hasAnything = lookup.quoteUrl || lookup.cardUrl || Object.keys(lookup.expanded).length > 0
+        || Object.keys(lookup.translations).length > 0;
     const result = hasAnything ? extractTweetDetails(post, lookup) : details;
     result.textContent = appendExpandedUrls(result.textContent, lookup.expanded);
     return result;
@@ -1204,7 +1322,8 @@ async function getTweetDetails(post) {
 // 新UIの投稿は、ここで別に取り出す。出力の形(行の並び)は旧UIと同じにそろえてある。
 //   - 投稿のURL・ID・ユーザー名・表示名は xdom.js の XDOM.extractNewInfo で取る
 //   - 投稿時刻は <time> が無いので、投稿ID(Snowflake ID)から求める
-//   - 本文は div[dir="auto"][lang]
+//   - 本文は div[dir="auto"][lang]。自動翻訳が表示されているときは lang が無くなり、
+//     直前に「英語からの翻訳」「原文を表示」の表示が付く
 //   - リンクカードは、本文の外にある t.co へのリンク(<a>)
 //   - 引用ポストは div[role="link"][tabindex="0"][data-href]。引用元のURLは data-href にあるので、通信への問い合わせは不要
 // ---------------------------------------------------------------------------
@@ -1215,17 +1334,55 @@ const NEW_UI_STATUS_PATH = /^\/([^/]+)\/status\/(\d+)\/?$/;
 const NEW_UI_QUOTE_SELECTOR = `${XDOM.EMBED_SELECTOR}[data-href*="/status/"]`;
 
 /**
- * 新UI: 投稿の本文の要素を返す(本文が無ければ null)。引用・埋め込みの枠の中のものは対象外。
- * タイムラインでは、本文(span[id$="-text"])と同じ div の中に「さらに表示」のボタンがあるので、
- * ボタンを含めないよう、span のほうを返す。
+ * 新UI: 本文らしい div か。
+ * 原文表示では lang が付き、自動翻訳表示では lang が無くなる。どちらも whitespace-pre-wrap が付く。
+ * 表示名の div には whitespace-pre-wrap が無いので、ここで区別できる。
  */
-function findNewUiPostText(post) {
-    for (const div of post.querySelectorAll('div[dir="auto"][lang]')) {
-        if (XDOM.isInsideEmbed(post, div)) continue;
-        if (div.closest('[data-article-part]')) continue; // 記事の見出し・本文の中は、ポスト自身の本文ではない
-        return div.querySelector(':scope > span[id$="-text"]') || div;
+function isNewUiBodyDiv(div) {
+    return div.tagName === 'DIV'
+        && div.getAttribute('dir') === 'auto'
+        && div.classList.contains('whitespace-pre-wrap');
+}
+
+/** 新UI: 本文の直前にある「英語からの翻訳」「原文を表示」などから、翻訳文が表示されているかを見る。 */
+function isNewUiTranslatedBody(div) {
+    let prev = div.previousElementSibling;
+    if (prev && isTranslationLabelText(prev.textContent)) return true;
+    // 原文表示の本文には lang が付く。自動翻訳表示では lang が無くなる。
+    return !div.hasAttribute('lang');
+}
+
+/**
+ * 新UI: 範囲の中の最初の本文を { div, textElement, translated } で返す(無ければ null)。
+ * タイムラインでは、本文(span[id$="-text"])と同じ div の中に「さらに表示」のボタンがあるので、
+ * ボタンを含めないよう、textElement には span のほうを入れる。
+ */
+function findNewUiBody(scope, shouldSkip) {
+    for (const div of scope.querySelectorAll('div[dir="auto"]')) {
+        if (!isNewUiBodyDiv(div)) continue;
+        if (shouldSkip && shouldSkip(div)) continue;
+        return {
+            div: div,
+            textElement: div.querySelector(':scope > span[id$="-text"]') || div,
+            translated: isNewUiTranslatedBody(div)
+        };
+    }
+    // 画面構造が変わって whitespace-pre-wrap が無くなった場合の代わり(原文表示だけでも取る)
+    for (const div of scope.querySelectorAll('div[dir="auto"][lang]')) {
+        if (shouldSkip && shouldSkip(div)) continue;
+        return {
+            div: div,
+            textElement: div.querySelector(':scope > span[id$="-text"]') || div,
+            translated: false
+        };
     }
     return null;
+}
+
+/** 新UI: 投稿そのものの本文を返す。引用・埋め込みの枠と記事の中のものは対象外。 */
+function findNewUiPostBody(post) {
+    return findNewUiBody(post, (div) =>
+        XDOM.isInsideEmbed(post, div) || !!div.closest('[data-article-part]'));
 }
 
 /**
@@ -1242,20 +1399,26 @@ function readNewUiEmbeddedFrame(block, linkMap) {
     const match = NEW_UI_STATUS_PATH.exec(new URL(block.getAttribute('data-href'), location.origin).pathname);
     if (!match) return null;
 
-    // 表示名は、本文(lang 属性あり)ではない最初の div[dir="auto"]
-    const nameElement = block.querySelector('div[dir="auto"]:not([lang])');
+    const body = findNewUiBody(block, null);
+    const textElement = body ? body.textElement : null;
+
+    // 表示名は、本文ではない最初の div[dir="auto"]
+    // (自動翻訳表示の本文にも lang が無いので、本文の div 自体は除く)
+    const nameElement = Array.from(block.querySelectorAll('div[dir="auto"]'))
+        .find((div) => !body || div !== body.div);
     const displayName = nameElement ? (getCombinedTextWithEmojis(nameElement).trim() || 'Unknown') : 'Unknown';
 
     // 引用元の本文だけ、リンクを完全なURLにする(旧UIの引用と同じ扱い)
-    const textElement = block.querySelector('div[dir="auto"][lang]');
     const text = textElement ? getCombinedTextWithEmojis(textElement, linkMap, true).trim() : '';
 
     return {
+        id: match[2],
         url: `https://x.com/${match[1]}/status/${match[2]}`,
         displayName: displayName,
         username: '@' + match[1],
         timestamp: XFN.timestampFromTweetId(match[2]),
         text: text,
+        translated: !!(body && body.translated),
         tcoLinks: collectTcoLinks(textElement)
     };
 }
@@ -1288,8 +1451,12 @@ function extractNewUiTweetDetails(post, lookup) {
     textContentParts.push(`${displayName} ${username}`);
     textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(tweetInfo.timestamp)}`);
 
-    const textElement = findNewUiPostText(post);
-    textContentParts.push('\n' + (textElement ? getCombinedTextWithEmojis(textElement).trim() : ''));
+    const body = findNewUiPostBody(post);
+    const textElement = body ? body.textElement : null;
+    const domText = textElement ? getCombinedTextWithEmojis(textElement).trim() : '';
+    const translations = lookup ? lookup.translations : {};
+    const postText = formatBody(domText, translations[tweetId], !!(body && body.translated));
+    textContentParts.push('\n' + postText);
 
     // リンクカード: 本文の外にある t.co へのリンク。href(t.co)をそのまま入れる。
     // 元のURLへの置き換えは、旧UIと同じく「t.co だけの行」の処理(getTweetDetails)が行う。
@@ -1308,8 +1475,13 @@ function extractNewUiTweetDetails(post, lookup) {
         if (quote.timestamp !== null) {
             textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(quote.timestamp)}`);
         }
-        textContentParts.push('\n' + quote.text);
+        const quoteText = formatBody(quote.text, translations[quote.id], quote.translated);
+        textContentParts.push('\n' + quoteText);
     }
+
+    const translationIds = [];
+    if (/^\d+$/.test(tweetId)) translationIds.push(tweetId);
+    if (quote) translationIds.push(quote.id);
 
     return {
         tweetInfo: tweetInfo,
@@ -1317,7 +1489,9 @@ function extractNewUiTweetDetails(post, lookup) {
         hasQuote: false,
         needsCardUrl: false,
         quoteTcoLinks: quote ? quote.tcoLinks : [],
-        postUrl: postUrl
+        postUrl: postUrl,
+        translationIds: translationIds,
+        quoteBodyLookupNeeded: false
     };
 }
 
@@ -1329,6 +1503,7 @@ function extractTweetDetails(post, lookup) {
     const quoteUrl = lookup ? lookup.quoteUrl : null;
     const cardUrl = lookup ? lookup.cardUrl : null;
     const linkMap = lookup ? lookup.expanded : null;
+    const translations = lookup ? lookup.translations : {};
 
     const tweetInfo = {};
     const textContentParts = [];
@@ -1387,7 +1562,10 @@ function extractTweetDetails(post, lookup) {
 
     // --- Step B & C: Branch for Article vs. Tweet Body ---
     const articleView = post.querySelector('[data-testid="twitterArticleRichTextView"]');
-    const tweetTextView = post.querySelector('[data-testid="tweetText"]');
+    // 本体に本文が無く、引用ポストにだけ本文がある場合に、引用元の本文を本体と取り違えない
+    const tweetTextView = Array.from(post.querySelectorAll('[data-testid="tweetText"]'))
+        .find((el) => !(quote && quote.block.contains(el))) || null;
+    const mainTranslated = !articleView && hasTranslationLabel(post, quote ? quote.block : null);
     let hasQuote = false;
     let needsCardUrl = false;
 
@@ -1421,7 +1599,8 @@ function extractTweetDetails(post, lookup) {
     } else { // It's a standard tweet
         tweetInfo.title = ''; // Ensure title is blank for non-articles
 
-        const postText = tweetTextView ? getCombinedTextWithEmojis(tweetTextView).trim() : '';
+        const domText = tweetTextView ? getCombinedTextWithEmojis(tweetTextView).trim() : '';
+        const postText = formatBody(domText, translations[tweetId], mainTranslated);
         textContentParts.push('\n' + postText);
 
         const cardLinkElement = post.querySelector('[data-testid="card.wrapper"] a');
@@ -1455,8 +1634,21 @@ function extractTweetDetails(post, lookup) {
             if (quoteTimestamp !== null) {
                 textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(quoteTimestamp)}`);
             }
-            textContentParts.push('\n' + quote.text);
+            const quoteIdMatch = quoteUrl ? /\/status\/(\d+)$/.exec(quoteUrl) : null;
+            const quoteText = formatBody(
+                quote.text,
+                quoteIdMatch ? translations[quoteIdMatch[1]] : null,
+                quote.translated
+            );
+            textContentParts.push('\n' + quoteText);
         }
+    }
+
+    const translationIds = [];
+    if (/^\d+$/.test(tweetId)) translationIds.push(tweetId);
+    if (quote && quoteUrl) {
+        const quoteIdMatch = /\/status\/(\d+)$/.exec(quoteUrl);
+        if (quoteIdMatch) translationIds.push(quoteIdMatch[1]);
     }
 
     return {
@@ -1465,7 +1657,9 @@ function extractTweetDetails(post, lookup) {
         hasQuote: hasQuote,
         needsCardUrl: needsCardUrl,
         quoteTcoLinks: quote ? quote.tcoLinks : [],
-        postUrl: postUrl
+        postUrl: postUrl,
+        translationIds: translationIds,
+        quoteBodyLookupNeeded: !!quote
     };
 }
 

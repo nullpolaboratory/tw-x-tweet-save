@@ -14,15 +14,18 @@
  *   4. ツイートID -> 記事(Article)の本文データ(マークダウン保存で使う)
  *      (見出し・太字・リンク・コードブロック・画像や動画の位置などを、構造のまま持っている。
  *       画面(DOM)から作るより正確なので、取れたときはこちらを使う)
+ *   5. ツイートID -> 自動翻訳の翻訳文と原文
+ *      (自動翻訳が表示されているとき、画面(DOM)には翻訳文しか無く、原文は通信の内容にしか無いため)
  *
  * content.js(isolated world)からは window.postMessage で問い合わせを受ける:
- *   要求: { __xpcb: 'req', reqId, id?, card?: true, article?: ツイートID, tco?: [t.coのURL, ...] }
- *   応答: { __xpcb: 'res', reqId, url, cardUrl, expanded, article, articleExtras }
+ *   要求: { __xpcb: 'req', reqId, id?, card?: true, article?: ツイートID, tco?: [t.coのURL, ...], translations?: [ツイートID, ...] }
+ *   応答: { __xpcb: 'res', reqId, url, cardUrl, expanded, article, articleExtras, translations }
  *         url      : id に対応する引用元URL(無ければ null)
  *         cardUrl  : card:true のとき、id に対応するカードの元URL(無ければ null)
  *         expanded : { t.coのURL: 元のURL }(見つかったものだけ)
  *         article  : article を指定したとき、そのツイートの記事データ(markdown.js が読む形。無ければ null)
  *         articleExtras : article があるとき { postText: 記事のポスト自身の本文, embedded: { 投稿ID: 埋め込みポストの情報 } }(新UIのみ。無ければ空)
+ *         translations  : { ツイートID: { translated: 翻訳文, original: 原文 } }(見つかったものだけ)
  *
  * 失敗しても元の通信には一切影響させない(すべて try/catch で握りつぶす)。
  */
@@ -38,6 +41,8 @@
     const MAX_TCO_PER_REQUEST = 50;
     const MAX_ARTICLE_ENTRIES = 30;   // 記事は大きいので、保持する数を絞る
     const MAX_TWEET_INFO_ENTRIES = 400;
+    const MAX_TRANSLATION_ENTRIES = 1000;
+    const MAX_TRANSLATIONS_PER_REQUEST = 10;
     // 旧UIは /i/api/graphql/、新UIは https://api.x.com/graphql/ に届く。両方に合うよう /graphql/ で見る
     const GRAPHQL_RE = /\/graphql\//;
     const PERMALINK_RE = /^https?:\/\/(?:x|twitter)\.com\/([^/\s?#]+)\/status\/(\d+)/;
@@ -54,6 +59,10 @@
     const articleMap = new Map();
     // ツイートID(rest_id) -> 投稿者・本文(新UIのみ。記事に埋め込まれたポストや、記事のポスト自身の本文に使う)
     const tweetInfoMap = new Map();
+    // ツイートID(rest_id) -> 自動翻訳の翻訳文と原文(t.co は応答時に元のURLへ直す)
+    const translationMap = new Map();
+    // レスポンスを読み取った順番。同じ完全さの本文が後から来たら、編集後の新しい本文として扱う。
+    let scanGeneration = 0;
 
     function remember(map, max, key, value) {
         if (map.has(key)) map.delete(key); // 挿入順を更新して古いものから捨てる
@@ -210,10 +219,64 @@
         return { title: typeof a.title === 'string' ? a.title : '', cover: cover, blocks: blocks, entityMap: entityMap, media: media };
     }
 
+    function unescapeTweetText(text) {
+        return text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    }
+
+    function sliceDisplayRange(text, range) {
+        let chars = Array.from(text);
+        if (Array.isArray(range) && range.length === 2) chars = chars.slice(range[0], range[1]);
+        return unescapeTweetText(chars.join(''));
+    }
+
+    // 原文と、その完全さの目安を返す。
+    // 同じ投稿でも、引用元として現れる形では長文の note_tweet が無く、
+    // details.full_text に冒頭だけが入っていることがある。
+    // そのため、単に後から来た形で上書きせず、完全な形を優先する。
+    // rank: note_tweet=40、通常投稿の全文らしいもの=30、長文の冒頭らしいもの=20、その他=10
+    function originalInfoOf(tweet) {
+        const note = tweet.note_tweet && tweet.note_tweet.note_tweet_results
+            && tweet.note_tweet.note_tweet_results.result;
+        if (note && typeof note.text === 'string' && note.text.trim() !== '') {
+            return { text: note.text, rank: 40 };
+        }
+
+        const details = tweet.details;
+        if (details && typeof details.full_text === 'string' && details.full_text.trim() !== '') {
+            const text = sliceDisplayRange(details.full_text, details.display_text_range);
+            const hasRange = Array.isArray(details.display_text_range)
+                && details.display_text_range.length === 2;
+            // 長文では details 側が冒頭だけになることがある。280文字前後を超えるものは完全とはみなさない。
+            const rank = hasRange ? (Array.from(text).length <= 300 ? 30 : 20) : 10;
+            return { text: text, rank: rank };
+        }
+
+        const legacy = tweet.legacy;
+        if (legacy && typeof legacy.full_text === 'string' && legacy.full_text.trim() !== '') {
+            const text = sliceDisplayRange(legacy.full_text, legacy.display_text_range);
+            const hasRange = Array.isArray(legacy.display_text_range)
+                && legacy.display_text_range.length === 2;
+            const rank = hasRange && !/…\s*$/.test(text) ? 30 : 10;
+            return { text: text, rank: rank };
+        }
+        return { text: '', rank: 0 };
+    }
+
+    // 候補の本文を採用するか決める。
+    // - より完全な形(rank が高い)なら採用する
+    // - 同じ完全さで、後のレスポンスから来たものなら、編集後の本文として採用する
+    //   (編集で短くなった場合に、古い長い本文を残さないため)
+    // - 同じレスポンス内の重複だけは、順序が不定なので長いほうを残す
+    function shouldReplaceBody(prevText, prevRank, prevGeneration, text, rank) {
+        if (!text) return false;
+        if (!prevText || rank > prevRank) return true;
+        if (rank < prevRank) return false;
+        if (scanGeneration > prevGeneration) return true;
+        return text.length > prevText.length;
+    }
+
     // 新UIのツイートから、投稿者と本文を控える。
     // 新UIは、本文が details.full_text(長文は note_tweet)、投稿者が core.user_results.result.core にある。
-    // full_text は < > & が &lt; &gt; &amp; になっており、display_text_range の範囲だけが画面に表示される本文
-    // (末尾の画像のt.coなどは範囲の外)。範囲の数え方は、文字(コードポイント)単位。
     function collectTweetInfo(o) {
         const details = o.details;
         if (!details || typeof details.full_text !== 'string') return;
@@ -221,21 +284,90 @@
         const user = result && result.core;
         if (!user || typeof user.screen_name !== 'string') return;
 
-        let text;
-        const note = o.note_tweet && o.note_tweet.note_tweet_results && o.note_tweet.note_tweet_results.result;
-        if (note && typeof note.text === 'string') {
-            text = note.text; // 長文。こちらは、エスケープされていない全文
-        } else {
-            let chars = Array.from(details.full_text);
-            const range = details.display_text_range;
-            if (Array.isArray(range) && range.length === 2) chars = chars.slice(range[0], range[1]);
-            text = chars.join('').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+        const info = originalInfoOf(o);
+        const prev = tweetInfoMap.get(o.rest_id);
+        if (prev && !shouldReplaceBody(prev.text, prev.rank || 0, prev.generation || 0, info.text, info.rank)) {
+            // 本文は完全なほうを残すが、投稿者情報だけは新しい形で更新する
+            remember(tweetInfoMap, MAX_TWEET_INFO_ENTRIES, o.rest_id, {
+                username: user.screen_name,
+                displayName: typeof user.name === 'string' ? user.name : prev.displayName,
+                text: prev.text,
+                rank: prev.rank || 0,
+                generation: prev.generation || 0
+            });
+            return;
         }
         remember(tweetInfoMap, MAX_TWEET_INFO_ENTRIES, o.rest_id, {
             username: user.screen_name,
             displayName: typeof user.name === 'string' ? user.name : '',
-            text: text
+            text: info.text,
+            rank: info.rank,
+            generation: scanGeneration
         });
+    }
+
+    // 翻訳文と原文を保持する。
+    // 以前は「長いほうを残す」だけだったが、それでは編集で短くなった投稿の古い本文が残る。
+    // 現在は完全さ(rank)を優先し、同じ完全さなら後のレスポンスのものを新しい本文として採用する。
+    function rememberTranslation(tweetId, translated, translatedRank, original, originalRank) {
+        const prev = translationMap.get(tweetId) || {
+            translated: '', translatedRank: 0, translatedGeneration: 0,
+            original: '', originalRank: 0, originalGeneration: 0
+        };
+        const next = { ...prev };
+        if (shouldReplaceBody(prev.translated, prev.translatedRank, prev.translatedGeneration,
+            translated, translatedRank)) {
+            next.translated = translated;
+            next.translatedRank = translatedRank;
+            next.translatedGeneration = scanGeneration;
+        }
+        if (shouldReplaceBody(prev.original, prev.originalRank, prev.originalGeneration,
+            original, originalRank)) {
+            next.original = original;
+            next.originalRank = originalRank;
+            next.originalGeneration = scanGeneration;
+        }
+        if (next.translated === '' && next.original === '') return;
+        remember(translationMap, MAX_TRANSLATION_ENTRIES, tweetId, next);
+    }
+
+    // 自動翻訳の翻訳文と原文を控える。
+    // 新UIの通信では grok_translated_post_with_availability.data.translation に全文、
+    // preview_translation に引用枠などで表示される短い翻訳文が入っている。
+    function collectTranslation(tweet) {
+        const holder = tweet.grok_translated_post_with_availability || tweet.grok_translated_post;
+        const data = holder && holder.data;
+        if (!data || typeof data.translation !== 'string' || data.translation.trim() === '') return;
+
+        if (data.entities && Array.isArray(data.entities.urls)) registerUrls(data.entities.urls);
+        const original = originalInfoOf(tweet);
+        rememberTranslation(tweet.rest_id, data.translation, 30, original.text, original.rank);
+    }
+
+    // 原文だけでも控える。翻訳文の項目が無い形で投稿が届いても、
+    // 画面の翻訳文に原文を付けたり、省略された本文を全文で補ったりできるようにするため。
+    function collectOriginal(tweet) {
+        const original = originalInfoOf(tweet);
+        rememberTranslation(tweet.rest_id, '', 0, original.text, original.rank);
+    }
+
+    function translationFor(tweetId) {
+        const info = translationMap.get(String(tweetId));
+        const tweetInfo = tweetInfoMap.get(String(tweetId));
+        const translated = info ? info.translated : '';
+        let original = info ? info.original : '';
+        const originalRank = info ? info.originalRank : 0;
+        const originalGeneration = info ? info.originalGeneration : 0;
+        if (tweetInfo && tweetInfo.text
+            && shouldReplaceBody(original, originalRank, originalGeneration,
+                tweetInfo.text, tweetInfo.rank || 0)) {
+            original = tweetInfo.text;
+        }
+        if (translated === '' && original === '') return null;
+        return {
+            translated: expandTcoInText(translated).trim(),
+            original: expandTcoInText(original).trim()
+        };
     }
 
     // 本文中の t.co を、分かっているものだけ元のURLにする
@@ -275,6 +407,7 @@
     // レスポンス全体を探索する。
     // エンドポイント(TweetDetail / HomeTimeline / ...)ごとの構造差に依存しないための汎用探索。
     function scan(root) {
+        scanGeneration++;
         const stack = [root];
         const pendingCards = [];
         while (stack.length) {
@@ -286,6 +419,14 @@
                 continue;
             }
 
+            // 削除済み・閲覧不可として届いた投稿は、以前に控えた本文を残さない
+            const typename = o.__typename || (o.result && o.result.__typename);
+            if (typeof o.rest_id === 'string'
+                && (typename === 'TweetTombstone' || typename === 'TweetUnavailable')) {
+                translationMap.delete(o.rest_id);
+                tweetInfoMap.delete(o.rest_id);
+            }
+
             const legacy = o.legacy;
             if (typeof o.rest_id === 'string' && legacy) {
                 if (typeof legacy.quoted_status_id_str === 'string') {
@@ -295,6 +436,9 @@
                 if (o.card) pendingCards.push(o);
             }
             if (typeof o.rest_id === 'string' && o.details) collectTweetInfo(o);
+            if (typeof o.rest_id === 'string' && (o.details || o.note_tweet || legacy)) collectOriginal(o);
+            if (typeof o.rest_id === 'string'
+                && (o.grok_translated_post_with_availability || o.grok_translated_post)) collectTranslation(o);
             // 記事のあるツイート(本文は ツイート.article.article_results.result.content_state)
             // 新UIの記事の通信(ArticleByTweetId)は、投稿IDがツイート自身ではなく、1つ外側の枠(rest_id と result を持つ)にある
             if (typeof o.rest_id === 'string') {
@@ -322,7 +466,8 @@
             // 引用ツイートも URL情報も記事も含まないレスポンスは、パースせずに即スキップ(負荷対策)
             if (typeof text !== 'string') return;
             if (text.indexOf('quoted_status_id_str') === -1 && text.indexOf('expanded_url') === -1
-                && text.indexOf('content_state') === -1 && text.indexOf('"details"') === -1) return;
+                && text.indexOf('content_state') === -1 && text.indexOf('"details"') === -1
+                && text.indexOf('grok_translated_post') === -1 && text.indexOf('"full_text"') === -1) return;
             scan(JSON.parse(text));
         } catch (e) {
             // 無視(元の通信には影響させない)
@@ -503,6 +648,15 @@
             ? { postText: articlePostText(String(data.article)), embedded: articleEmbedded(article) }
             : null;
 
-        window.postMessage({ __xpcb: 'res', reqId: data.reqId, url: url, cardUrl: cardUrl, expanded: expanded, article: article, articleExtras: articleExtras }, location.origin);
+        const translations = {};
+        if (Array.isArray(data.translations)) {
+            for (const id of data.translations.slice(0, MAX_TRANSLATIONS_PER_REQUEST)) {
+                if (typeof id !== 'string' && typeof id !== 'number') continue;
+                const info = translationFor(id);
+                if (info) translations[String(id)] = info;
+            }
+        }
+
+        window.postMessage({ __xpcb: 'res', reqId: data.reqId, url: url, cardUrl: cardUrl, expanded: expanded, article: article, articleExtras: articleExtras, translations: translations }, location.origin);
     });
 })();

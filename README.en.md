@@ -16,6 +16,8 @@ A Chrome extension that copies the content of X (formerly Twitter) posts, or sav
 - The post time is shown as this device's time together with UTC (e.g. `Timestamp: 2026-12-11 13:20:41 (UTC+09:00) / 2026-12-11 04:20:41 (UTC)`).
 - The saved text can also end with the time it was saved (optional, off by default).
 - A quoted post is appended after "--- 引用元ポスト ---" (with one blank line before and after it) with its URL, author, date and time, and text.
+- When X's automatic translation is shown for a post or quoted post, the original text is also output after the translation, under "--- 原文 ---".
+- When a post body is cut off by "Show more" or in a quote frame, the full text from the fetched data is output after checking that it matches the text shown on the screen.
 - An article can optionally be saved as Markdown with its images (original resolution) in one ZIP file (off by default. Videos are not saved; a numbered note is placed where each video is).
 - The file name template, the time zone for dates (this device / Japan time), the save dialog and the display language (日本語 / English) can be set on the options page. Settings can also be exported to and imported from JSON.
 - Works on `x.com` and `twitter.com`.
@@ -49,7 +51,7 @@ The content is output in this order:
 1. The post URL
 2. Display name and account name (e.g. `Test Taro @taro`)
 3. Date and time of the post (`Timestamp:` followed by this device's time and UTC, e.g. `Timestamp: 2026-12-11 13:20:41 (UTC+09:00) / 2026-12-11 04:20:41 (UTC)`)
-4. The text (for an article, `Title:` and its body)
+4. The text (for an article, `Title:` and its body; when automatic translation is shown, the translation followed by "--- 原文 ---" and the original text)
 5. The original URL of an embedded card, if any
 6. For a quoted post, "--- 引用元ポスト ---" (with one blank line before and after it) followed by the quoted post's URL, display name and account name, date and time, and text
    - A quoted post embedded inside an article body is output in the same format. Because the article text continues after the quote, the end of the quote is marked with the line "--- 引用元ポスト ここまで ---". Both the start and the end lines have one blank line before and after them. The quoted post's reply, repost, like and view counts, the video length and similar items are not output.
@@ -57,7 +59,7 @@ The content is output in this order:
 
 The format of this content is not affected by the display language. The times after `Timestamp:` and `Saved:` are always this device's time and UTC, not the "Time zone" setting.
 
-The quoted post's URL and the original URLs of shortened links are not shown on the screen, so they are looked up from the data X's own page has fetched. **The extension never calls X's API itself.** If something cannot be found, only that line is omitted.
+The quoted post's URL, the original URLs of shortened links, the original text behind an automatic translation, and the full text of a cut-off post are not shown on the screen, so they are looked up from the data X's own page has fetched. **The extension never calls X's API itself.** If something cannot be found, only that line is omitted (if the original text cannot be found, only the translation shown on the screen is output).
 
 ### Only the text shown on the screen can be captured
 
@@ -67,6 +69,8 @@ The text this extension captures is **only the part shown on the browser screen*
 - The quoted post was deleted or is private, so its text is not shown.
 
 The reason is that the extension works by reading X's page (the DOM) and is designed so that **it never calls X's API itself**. The full text of an omitted part is not on the screen, so it cannot be obtained by reading the screen. If you need the full text of a shortened post, open that post first so that the full text is shown, and then save it.
+
+However, if the data X's page has fetched contains the full text and it matches the text shown on the screen, the full text is output without pressing "Show more". For a post or quoted post showing an automatic translation, both the translation and the original are output.
 
 Note that for an image in an article body, what is output is not the image file's URL but a link to X's image viewer page (`.../article/.../media/...`). The image itself is not saved.
 
@@ -277,7 +281,7 @@ Settings are stored only in the browser (`chrome.storage.local`). Nothing is sen
 | File | Description |
 |---|---|
 | `manifest.json` | Extension definition |
-| `inject.js` | Runs in the page (MAIN world) and collects quoted-post, shortened-link and card URLs and the article body data from X's network data |
+| `inject.js` | Runs in the page (MAIN world) and collects quoted-post, shortened-link and card URLs, the article body data, and automatic-translation texts and originals from X's network data |
 | `content.js / styles.css` | Adds the three buttons to X pages and builds the post content |
 | `background.js` | Saves the text and downloads the ZIP of Markdown saving (service worker) |
 | `markdown.js` | Converts the article data to Markdown |
@@ -302,6 +306,17 @@ Settings are stored only in the browser (`chrome.storage.local`). Nothing is sen
 ## Changelog
 
 Versions 1.1.0 and 1.2.0 were local test versions and were not released.
+
+### v1.4.0
+
+- Post and quoted-post text cut off by "Show more" or in a quote frame is now completed from the fetched data, only when it matches the text shown on the screen.
+- When retaining text for the same post, the more complete form is now preferred, and among equally complete forms the one from later fetched data is used, instead of simply keeping the longer text. This avoids retaining stale text after an edit that shortened a post, or text for a post later reported as deleted.
+
+### v1.3.1
+
+- Fixed post and quoted-post text not being captured when X's automatic translation was shown.
+- When automatic translation is shown, the original text is now also output after the translation, under "--- 原文 ---".
+- Fixed the main post being misidentified as another post linked from its text on an individual post page.
 
 ### v1.3.0
 
