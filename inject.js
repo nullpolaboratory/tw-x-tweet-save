@@ -16,16 +16,19 @@
  *       画面(DOM)から作るより正確なので、取れたときはこちらを使う)
  *   5. ツイートID -> 自動翻訳の翻訳文と原文
  *      (自動翻訳が表示されているとき、画面(DOM)には翻訳文しか無く、原文は通信の内容にしか無いため)
+ *   6. ツイートID -> 編集履歴の投稿ID一覧
+ *      (各版の日時とアドレスは投稿IDから作れる。本文そのものは保持しない)
  *
  * content.js(isolated world)からは window.postMessage で問い合わせを受ける:
- *   要求: { __xpcb: 'req', reqId, id?, card?: true, article?: ツイートID, tco?: [t.coのURL, ...], translations?: [ツイートID, ...] }
- *   応答: { __xpcb: 'res', reqId, url, cardUrl, expanded, article, articleExtras, translations }
+ *   要求: { __xpcb: 'req', reqId, id?, card?: true, article?: ツイートID, tco?: [t.coのURL, ...], translations?: [ツイートID, ...], editHistories?: [ツイートID, ...] }
+ *   応答: { __xpcb: 'res', reqId, url, cardUrl, expanded, article, articleExtras, translations, editHistories }
  *         url      : id に対応する引用元URL(無ければ null)
  *         cardUrl  : card:true のとき、id に対応するカードの元URL(無ければ null)
  *         expanded : { t.coのURL: 元のURL }(見つかったものだけ)
  *         article  : article を指定したとき、そのツイートの記事データ(markdown.js が読む形。無ければ null)
  *         articleExtras : article があるとき { postText: 記事のポスト自身の本文, embedded: { 投稿ID: 埋め込みポストの情報 } }(新UIのみ。無ければ空)
  *         translations  : { ツイートID: { translated: 翻訳文, original: 原文 } }(見つかったものだけ)
+ *         editHistories : { ツイートID: [初回版ID, ..., 最新版ID] }(編集済みで見つかったものだけ)
  *
  * 失敗しても元の通信には一切影響させない(すべて try/catch で握りつぶす)。
  */
@@ -43,6 +46,8 @@
     const MAX_TWEET_INFO_ENTRIES = 400;
     const MAX_TRANSLATION_ENTRIES = 1000;
     const MAX_TRANSLATIONS_PER_REQUEST = 10;
+    const MAX_EDIT_HISTORY_ENTRIES = 1000;
+    const MAX_EDIT_HISTORIES_PER_REQUEST = 10;
     // 旧UIは /i/api/graphql/、新UIは https://api.x.com/graphql/ に届く。両方に合うよう /graphql/ で見る
     const GRAPHQL_RE = /\/graphql\//;
     const PERMALINK_RE = /^https?:\/\/(?:x|twitter)\.com\/([^/\s?#]+)\/status\/(\d+)/;
@@ -61,6 +66,8 @@
     const tweetInfoMap = new Map();
     // ツイートID(rest_id) -> 自動翻訳の翻訳文と原文(t.co は応答時に元のURLへ直す)
     const translationMap = new Map();
+    // ツイートID(rest_id) -> 編集履歴の投稿ID一覧(初回版から最新版の順)
+    const editHistoryMap = new Map();
     // レスポンスを読み取った順番。同じ完全さの本文が後から来たら、編集後の新しい本文として扱う。
     let scanGeneration = 0;
 
@@ -351,6 +358,30 @@
         rememberTranslation(tweet.rest_id, '', 0, original.text, original.rank);
     }
 
+    // 編集履歴の投稿ID一覧を控える。
+    // 現在の版では edit_control.edit_control_initial.edit_tweet_ids、
+    // 初回版では edit_control.edit_tweet_ids に入る。
+    function collectEditHistory(tweet) {
+        const control = tweet.edit_control;
+        if (!control || typeof control !== 'object') return;
+        const raw = Array.isArray(control.edit_tweet_ids)
+            ? control.edit_tweet_ids
+            : (control.edit_control_initial && control.edit_control_initial.edit_tweet_ids);
+        if (!Array.isArray(raw)) return;
+        const ids = [];
+        for (const value of raw) {
+            const id = String(value);
+            if (!/^\d+$/.test(id)) return;
+            if (!ids.includes(id)) ids.push(id);
+        }
+        // 自分自身を含まない一覧や、編集されていない単独IDは使わない。
+        if (ids.length < 2 || !ids.includes(String(tweet.rest_id))) return;
+        // 同じ投稿の複数形で短い・古い一覧が来ても、長い一覧を残す。
+        const prev = editHistoryMap.get(String(tweet.rest_id));
+        if (prev && prev.length > ids.length) return;
+        remember(editHistoryMap, MAX_EDIT_HISTORY_ENTRIES, String(tweet.rest_id), ids);
+    }
+
     function translationFor(tweetId) {
         const info = translationMap.get(String(tweetId));
         const tweetInfo = tweetInfoMap.get(String(tweetId));
@@ -425,6 +456,7 @@
                 && (typename === 'TweetTombstone' || typename === 'TweetUnavailable')) {
                 translationMap.delete(o.rest_id);
                 tweetInfoMap.delete(o.rest_id);
+                editHistoryMap.delete(o.rest_id);
             }
 
             const legacy = o.legacy;
@@ -435,6 +467,7 @@
                 }
                 if (o.card) pendingCards.push(o);
             }
+            if (typeof o.rest_id === 'string' && o.edit_control) collectEditHistory(o);
             if (typeof o.rest_id === 'string' && o.details) collectTweetInfo(o);
             if (typeof o.rest_id === 'string' && (o.details || o.note_tweet || legacy)) collectOriginal(o);
             if (typeof o.rest_id === 'string'
@@ -467,7 +500,8 @@
             if (typeof text !== 'string') return;
             if (text.indexOf('quoted_status_id_str') === -1 && text.indexOf('expanded_url') === -1
                 && text.indexOf('content_state') === -1 && text.indexOf('"details"') === -1
-                && text.indexOf('grok_translated_post') === -1 && text.indexOf('"full_text"') === -1) return;
+                && text.indexOf('grok_translated_post') === -1 && text.indexOf('"full_text"') === -1
+                && text.indexOf('edit_control') === -1) return;
             scan(JSON.parse(text));
         } catch (e) {
             // 無視(元の通信には影響させない)
@@ -657,6 +691,15 @@
             }
         }
 
-        window.postMessage({ __xpcb: 'res', reqId: data.reqId, url: url, cardUrl: cardUrl, expanded: expanded, article: article, articleExtras: articleExtras, translations: translations }, location.origin);
+        const editHistories = {};
+        if (Array.isArray(data.editHistories)) {
+            for (const id of data.editHistories.slice(0, MAX_EDIT_HISTORIES_PER_REQUEST)) {
+                if (typeof id !== 'string' && typeof id !== 'number') continue;
+                const ids = editHistoryMap.get(String(id));
+                if (ids) editHistories[String(id)] = ids.slice();
+            }
+        }
+
+        window.postMessage({ __xpcb: 'res', reqId: data.reqId, url: url, cardUrl: cardUrl, expanded: expanded, article: article, articleExtras: articleExtras, translations: translations, editHistories: editHistories }, location.origin);
     });
 })();

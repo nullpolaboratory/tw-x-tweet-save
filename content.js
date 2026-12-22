@@ -1169,16 +1169,59 @@ function sanitizeTranslations(translations, requestedIds) {
 }
 
 /**
+ * inject.js から受け取った編集履歴を、安全な形にする。
+ * 問い合わせたツイートIDに対する応答だけを採用し、自分自身を含む2件以上の一覧だけを使う。
+ */
+function sanitizeEditHistories(editHistories, requestedIds) {
+    const result = {};
+    if (!editHistories || typeof editHistories !== 'object') return result;
+    for (const id of requestedIds) {
+        const raw = editHistories[String(id)];
+        if (!Array.isArray(raw)) continue;
+        const ids = [];
+        let valid = true;
+        for (const value of raw) {
+            const versionId = String(value);
+            if (!/^\d+$/.test(versionId)) { valid = false; break; }
+            if (!ids.includes(versionId)) ids.push(versionId);
+        }
+        if (valid && ids.length >= 2 && ids.includes(String(id))) {
+            result[String(id)] = ids;
+        }
+    }
+    return result;
+}
+
+/**
+ * 編集履歴を、Timestamp の直後に入れる行にする。
+ * 各版の本文は入れず、日時とアドレスだけを初回版から最新版の順に出す。
+ */
+function formatEditHistoryLines(username, tweetId, lookup) {
+    const ids = lookup && lookup.editHistories ? lookup.editHistories[String(tweetId)] : null;
+    if (!Array.isArray(ids) || ids.length < 2) return [];
+    const account = String(username || '').replace(/^@/, '');
+    if (!account) return [];
+    const lines = ['Edit history:'];
+    for (const id of ids) {
+        const timestamp = XFN.timestampFromTweetId(id);
+        const when = timestamp !== null ? XFN.formatDeviceAndUtc(timestamp) : '';
+        lines.push(`- ${when} https://x.com/${account}/status/${id}`.replace('-  ', '- '));
+    }
+    return lines;
+}
+
+/**
  * inject.js に、次のものを1回の問い合わせでまとめて尋ねる。
  *   (1) 外側ツイートIDに対応する引用元URL        (wantQuote)
  *   (2) 外側ツイートIDに対応するカード(埋め込み)の元URL (wantCard)
  *   (3) t.co に対応する元URL                     (tcoList)
  *   (4) 自動翻訳の翻訳文と原文                   (translationIds)
+ *   (5) 編集履歴の投稿ID一覧                     (editHistoryIds)
  * 見つからない・応答が無い場合は空の結果を返す(reject はしない)。
  */
 function requestLookup(tweetId, options) {
     return new Promise((resolve) => {
-        const empty = { quoteUrl: null, cardUrl: null, expanded: {}, article: null, articleExtras: sanitizeArticleExtras(null), translations: {} };
+        const empty = { quoteUrl: null, cardUrl: null, expanded: {}, article: null, articleExtras: sanitizeArticleExtras(null), translations: {}, editHistories: {} };
         const hasId = !!tweetId && tweetId !== 'undefined';
         const askQuote = hasId && !!options.wantQuote;
         const askCard = hasId && !!options.wantCard;
@@ -1187,7 +1230,10 @@ function requestLookup(tweetId, options) {
         const translationIds = Array.from(new Set((options.translationIds || [])
             .map((id) => String(id))
             .filter((id) => /^\d+$/.test(id))));
-        if (!askQuote && !askCard && !askArticle && tcoList.length === 0 && translationIds.length === 0) {
+        const editHistoryIds = Array.from(new Set((options.editHistoryIds || [])
+            .map((id) => String(id))
+            .filter((id) => /^\d+$/.test(id))));
+        if (!askQuote && !askCard && !askArticle && tcoList.length === 0 && translationIds.length === 0 && editHistoryIds.length === 0) {
             resolve(empty);
             return;
         }
@@ -1214,7 +1260,8 @@ function requestLookup(tweetId, options) {
                     expanded: sanitizeExpanded(data.expanded, tcoList),
                     article: askArticle ? sanitizeArticle(data.article) : null,
                     articleExtras: sanitizeArticleExtras(askArticle ? data.articleExtras : null),
-                    translations: sanitizeTranslations(data.translations, translationIds)
+                    translations: sanitizeTranslations(data.translations, translationIds),
+                    editHistories: sanitizeEditHistories(data.editHistories, editHistoryIds)
                 });
             }
         };
@@ -1228,6 +1275,7 @@ function requestLookup(tweetId, options) {
         if (askArticle) request.article = String(tweetId);
         if (tcoList.length > 0) request.tco = tcoList;
         if (translationIds.length > 0) request.translations = translationIds;
+        if (editHistoryIds.length > 0) request.editHistories = editHistoryIds;
         window.postMessage(request, location.origin);
     });
 }
@@ -1294,21 +1342,26 @@ async function getTweetDetails(post) {
         wantQuote: needQuoteUrl,
         wantCard: needCardUrl,
         tcoList: tcoList,
-        translationIds: translationIds
+        translationIds: translationIds,
+        editHistoryIds: translationIds
     });
 
     // 旧UIでは、引用元の投稿IDが引用元URLを取るまで分からない。
     // 引用ポストがある場合は、そのIDで翻訳文と原文をもう一度尋ねる。
     if (details.quoteBodyLookupNeeded && lookup.quoteUrl) {
         const quoteIdMatch = /\/status\/(\d+)$/.exec(lookup.quoteUrl);
-        if (quoteIdMatch && !lookup.translations[quoteIdMatch[1]]) {
-            const quoteLookup = await requestLookup(tweetId, { translationIds: [quoteIdMatch[1]] });
+        if (quoteIdMatch && (!lookup.translations[quoteIdMatch[1]] || !lookup.editHistories[quoteIdMatch[1]])) {
+            const quoteLookup = await requestLookup(tweetId, {
+                translationIds: [quoteIdMatch[1]],
+                editHistoryIds: [quoteIdMatch[1]]
+            });
             Object.assign(lookup.translations, quoteLookup.translations);
+            Object.assign(lookup.editHistories, quoteLookup.editHistories);
         }
     }
 
     const hasAnything = lookup.quoteUrl || lookup.cardUrl || Object.keys(lookup.expanded).length > 0
-        || Object.keys(lookup.translations).length > 0;
+        || Object.keys(lookup.translations).length > 0 || Object.keys(lookup.editHistories).length > 0;
     const result = hasAnything ? extractTweetDetails(post, lookup) : details;
     result.textContent = appendExpandedUrls(result.textContent, lookup.expanded);
     return result;
@@ -1450,6 +1503,7 @@ function extractNewUiTweetDetails(post, lookup) {
     if (postUrl) textContentParts.push(postUrl);
     textContentParts.push(`${displayName} ${username}`);
     textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(tweetInfo.timestamp)}`);
+    textContentParts.push(...formatEditHistoryLines(username, tweetId, lookup));
 
     const body = findNewUiPostBody(post);
     const textElement = body ? body.textElement : null;
@@ -1475,6 +1529,7 @@ function extractNewUiTweetDetails(post, lookup) {
         if (quote.timestamp !== null) {
             textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(quote.timestamp)}`);
         }
+        textContentParts.push(...formatEditHistoryLines(quote.username, quote.id, lookup));
         const quoteText = formatBody(quote.text, translations[quote.id], quote.translated);
         textContentParts.push('\n' + quoteText);
     }
@@ -1558,6 +1613,7 @@ function extractTweetDetails(post, lookup) {
     if(postUrl) textContentParts.push(postUrl);
     textContentParts.push(`${displayName} ${username}`);
     textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(tweetInfo.timestamp)}`);   // 端末の時刻とUTCを併記
+    textContentParts.push(...formatEditHistoryLines(username, tweetId, lookup));
 
 
     // --- Step B & C: Branch for Article vs. Tweet Body ---
@@ -1635,6 +1691,9 @@ function extractTweetDetails(post, lookup) {
                 textContentParts.push(`Timestamp: ${XFN.formatDeviceAndUtc(quoteTimestamp)}`);
             }
             const quoteIdMatch = quoteUrl ? /\/status\/(\d+)$/.exec(quoteUrl) : null;
+            if (quoteIdMatch) {
+                textContentParts.push(...formatEditHistoryLines(quote.username, quoteIdMatch[1], lookup));
+            }
             const quoteText = formatBody(
                 quote.text,
                 quoteIdMatch ? translations[quoteIdMatch[1]] : null,

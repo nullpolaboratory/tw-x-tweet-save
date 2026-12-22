@@ -17,6 +17,7 @@ A Chrome extension that copies the content of X (formerly Twitter) posts, or sav
 - The saved text can also end with the time it was saved (optional, off by default).
 - A quoted post is appended after "--- 引用元ポスト ---" (with one blank line before and after it) with its URL, author, date and time, and text.
 - When X's automatic translation is shown for a post or quoted post, the original text is also output after the translation, under "--- 原文 ---".
+- For an edited post or quoted post, `Edit history:` after `Timestamp:` lists each version's date/time and address from the first version to the latest (the text of each version is not output).
 - When a post body is cut off by "Show more" or in a quote frame, the full text from the fetched data is output after checking that it matches the text shown on the screen.
 - An article can optionally be saved as Markdown with its images (original resolution) in one ZIP file (off by default. Videos are not saved; a numbered note is placed where each video is).
 - The file name template, the time zone for dates (this device / Japan time), the save dialog and the display language (日本語 / English) can be set on the options page. Settings can also be exported to and imported from JSON.
@@ -59,7 +60,7 @@ The content is output in this order:
 
 The format of this content is not affected by the display language. The times after `Timestamp:` and `Saved:` are always this device's time and UTC, not the "Time zone" setting.
 
-The quoted post's URL, the original URLs of shortened links, the original text behind an automatic translation, and the full text of a cut-off post are not shown on the screen, so they are looked up from the data X's own page has fetched. **The extension never calls X's API itself.** If something cannot be found, only that line is omitted (if the original text cannot be found, only the translation shown on the screen is output).
+The quoted post's URL, the original URLs of shortened links, the original text behind an automatic translation, the full text of a cut-off post, and the post IDs in an edit history are not shown on the screen, so they are looked up from the data X's own page has fetched. **The extension never calls X's API itself.** If something cannot be found, only that line is omitted (if the original text cannot be found, only the translation shown on the screen is output).
 
 ### Only the text shown on the screen can be captured
 
@@ -306,6 +307,11 @@ Settings are stored only in the browser (`chrome.storage.local`). Nothing is sen
 ## Changelog
 
 Versions 1.1.0 and 1.2.0 were local test versions and were not released.
+
+### v1.4.1
+
+- Fixed the author, date/time, and file name not being captured on the individual page of an edited post.
+- For an edited post or quoted post, `Edit history:` after `Timestamp:` now lists each version's date/time and address.
 
 ### v1.4.0
 
