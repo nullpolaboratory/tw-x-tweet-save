@@ -308,6 +308,10 @@ Settings are stored only in the browser (`chrome.storage.local`). Nothing is sen
 
 Versions 1.1.0 and 1.2.0 were local test versions and were not released.
 
+### v1.4.2
+
+- Fixed article Markdown saving after X changed how initial page data is delivered.
+
 ### v1.4.1
 
 - Fixed the author, date/time, and file name not being captured on the individual page of an edited post.
